@@ -1,4 +1,4 @@
-name: Build OpenCompanion APK
+name: Build Jarvis BR APK
 
 on:
   workflow_dispatch:
@@ -8,22 +8,234 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@v4
-
+      - name: Apply native Brazilian Portuguese voice
+        run: |
+          git apply --whitespace=nowarn <<'JARVIS_PATCH'
+          diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+          index f10229e..9769470 100644
+          --- a/app/build.gradle.kts
+          +++ b/app/build.gradle.kts
+          @@ -31,6 +31,9 @@ android {
+               }
+           
+               buildTypes {
+          +        debug {
+          +            applicationIdSuffix = ".ptbr"
+          +        }
+                   release {
+                       isMinifyEnabled = true
+                       isShrinkResources = true
+          diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+          index df6fe3b..ff3ca40 100644
+          --- a/app/src/main/AndroidManifest.xml
+          +++ b/app/src/main/AndroidManifest.xml
+          @@ -14,6 +14,12 @@
+               <uses-feature android:name="android.hardware.microphone" android:required="true" />
+               <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+           
+          +    <queries>
+          +        <intent>
+          +            <action android:name="android.intent.action.TTS_SERVICE" />
+          +        </intent>
+          +    </queries>
+          +
+               <application
+                   android:name=".App"
+                   android:label="@string/app_name"
+          diff --git a/app/src/main/kotlin/io/github/vynride/opencompanion/platform/AndroidSpeechSynth.kt b/app/src/main/kotlin/io/github/vynride/opencompanion/platform/AndroidSpeechSynth.kt
+          new file mode 100644
+          index 0000000..bc7cbc8
+          --- /dev/null
+          +++ b/app/src/main/kotlin/io/github/vynride/opencompanion/platform/AndroidSpeechSynth.kt
+          @@ -0,0 +1,93 @@
+          +// SPDX-License-Identifier: AGPL-3.0-or-later
+          +package io.github.vynride.opencompanion.platform
+          +
+          +import android.content.Context
+          +import android.os.Bundle
+          +import android.speech.tts.TextToSpeech
+          +import android.speech.tts.UtteranceProgressListener
+          +import io.github.vynride.opencompanion.core.api.PCM_RATE
+          +import io.github.vynride.opencompanion.core.api.SpeechSynth
+          +import io.github.vynride.opencompanion.core.audio.Resampler
+          +import io.github.vynride.opencompanion.core.audio.parseWav
+          +import io.github.vynride.opencompanion.core.audio.toLittleEndianBytes
+          +import kotlinx.coroutines.CancellationException
+          +import kotlinx.coroutines.CompletableDeferred
+          +import kotlinx.coroutines.Dispatchers
+          +import kotlinx.coroutines.flow.Flow
+          +import kotlinx.coroutines.flow.flow
+          +import kotlinx.coroutines.sync.Mutex
+          +import kotlinx.coroutines.sync.withLock
+          +import kotlinx.coroutines.withContext
+          +import kotlinx.coroutines.withTimeoutOrNull
+          +import java.io.File
+          +import java.io.IOException
+          +import java.util.Locale
+          +import java.util.UUID
+          +
+          +/** Uses the installed Android speech engine, not an HTTP speech service. */
+          +class AndroidSpeechSynth(
+          +    private val context: Context,
+          +    private val speed: Float,
+          +) : SpeechSynth {
+          +    private val lock = Mutex()
+          +
+          +    override suspend fun synthesize(text: String): ByteArray = lock.withLock {
+          +        withContext(Dispatchers.IO) {
+          +            val file = File.createTempFile("jarvis-", ".wav", context.cacheDir)
+          +            val initialized = CompletableDeferred<Int>()
+          +            var engine: TextToSpeech? = null
+          +            try {
+          +                val tts = TextToSpeech(context) { status -> initialized.complete(status) }
+          +                engine = tts
+          +                if (withTimeoutOrNull(15_000) { initialized.await() } != TextToSpeech.SUCCESS) {
+          +                    throw IOException("Android TTS initialization failed")
+          +                }
+          +                val locale = Locale("pt", "BR")
+          +                if (tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
+          +                    throw IOException("Install a Portuguese (Brazil) voice in Android TTS settings")
+          +                }
+          +                // Prefer a local Brazilian voice when one is installed.
+          +                tts.voices?.firstOrNull {
+          +                    it.locale.language == "pt" && it.locale.country == "BR" && !it.isNetworkConnectionRequired
+          +                }?.let { tts.setVoice(it) }
+          +                tts.setSpeechRate(speed)
+          +                val done = CompletableDeferred<Boolean>()
+          +                val id = UUID.randomUUID().toString()
+          +                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+          +                    override fun onStart(utteranceId: String?) = Unit
+          +                    override fun onDone(utteranceId: String?) { if (utteranceId == id) done.complete(true) }
+          +                    @Deprecated("Deprecated in Android")
+          +                    override fun onError(utteranceId: String?) { if (utteranceId == id) done.complete(false) }
+          +                    override fun onError(utteranceId: String?, errorCode: Int) { if (utteranceId == id) done.complete(false) }
+          +                    override fun onStop(utteranceId: String?, interrupted: Boolean) { if (utteranceId == id) done.complete(false) }
+          +                })
+          +                if (tts.synthesizeToFile(text, Bundle(), file, id) != TextToSpeech.SUCCESS ||
+          +                    withTimeoutOrNull(60_000) { done.await() } != true
+          +                ) throw IOException("Android TTS could not synthesize speech")
+          +                val bytes = file.readBytes()
+          +                val wav = parseWav(bytes)
+          +                if (wav.rateHz <= 0 || wav.samples.isEmpty()) throw IOException("Empty Android TTS audio")
+          +                bytes
+          +            } catch (e: CancellationException) {
+          +                throw e
+          +            } catch (e: Exception) {
+          +                throw IOException("Native Android TTS failed: ${e.message}", e)
+          +            } finally {
+          +                engine?.let { runCatching { it.stop() }; runCatching { it.shutdown() } }
+          +                file.delete()
+          +            }
+          +        }
+          +    }
+          +
+          +    override fun stream(text: String): Flow<ByteArray> = flow {
+          +        // The core player expects 24 kHz mono PCM, not a WAV header.
+          +        val wav = parseWav(synthesize(text))
+          +        val pcm = Resampler(wav.rateHz, PCM_RATE).process(wav.samples).toLittleEndianBytes()
+          +        var offset = 0
+          +        while (offset < pcm.size) {
+          +            val end = minOf(offset + 4800, pcm.size)
+          +            emit(pcm.copyOfRange(offset, end))
+          +            offset = end
+          +        }
+          +    }
+          +}
+          diff --git a/app/src/main/kotlin/io/github/vynride/opencompanion/service/CompanionService.kt b/app/src/main/kotlin/io/github/vynride/opencompanion/service/CompanionService.kt
+          index 9a416a4..fbf9241 100644
+          --- a/app/src/main/kotlin/io/github/vynride/opencompanion/service/CompanionService.kt
+          +++ b/app/src/main/kotlin/io/github/vynride/opencompanion/service/CompanionService.kt
+          @@ -19,6 +19,7 @@ import io.github.vynride.opencompanion.core.Ports
+           import io.github.vynride.opencompanion.core.ports.SystemClock
+           import io.github.vynride.opencompanion.platform.AndroidAudioInput
+           import io.github.vynride.opencompanion.platform.AndroidAudioOutput
+          +import io.github.vynride.opencompanion.platform.AndroidSpeechSynth
+           import io.github.vynride.opencompanion.platform.AndroidClipboard
+           import io.github.vynride.opencompanion.platform.AndroidHaptics
+           import io.github.vynride.opencompanion.platform.AndroidNotifications
+          @@ -140,6 +141,7 @@ class CompanionService : Service() {
+                       Ports(
+                           audioInput = AndroidAudioInput(graph.log),
+                           audioOutput = AndroidAudioOutput(this, graph.log),
+          +                speechSynth = AndroidSpeechSynth(applicationContext, config.tts.speed.toFloat()),
+                           camera = camera,
+                           sensors = AndroidSensors(this),
+                           screen = ScreenRelay,
+          diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+          index ff133de..3986e27 100644
+          --- a/app/src/main/res/values/strings.xml
+          +++ b/app/src/main/res/values/strings.xml
+          @@ -1,6 +1,6 @@
+           <?xml version="1.0" encoding="utf-8"?>
+           <resources>
+          -    <string name="app_name">opencompanion</string>
+          +    <string name="app_name">Jarvis BR</string>
+               <string name="notification_channel_name">Companion</string>
+               <string name="notification_channel_alerts">Companion alerts</string>
+               <string name="notification_running">Listening for the wake word</string>
+          diff --git a/core/src/main/kotlin/io/github/vynride/opencompanion/core/Companion.kt b/core/src/main/kotlin/io/github/vynride/opencompanion/core/Companion.kt
+          index 3a2dcab..9e137a3 100644
+          --- a/core/src/main/kotlin/io/github/vynride/opencompanion/core/Companion.kt
+          +++ b/core/src/main/kotlin/io/github/vynride/opencompanion/core/Companion.kt
+          @@ -6,6 +6,7 @@ import io.github.vynride.opencompanion.core.api.ChatClient
+           import io.github.vynride.opencompanion.core.api.ConnectionPrewarmer
+           import io.github.vynride.opencompanion.core.api.OpenAiSpeechSynth
+           import io.github.vynride.opencompanion.core.api.OpenAiTranscriber
+          +import io.github.vynride.opencompanion.core.api.SpeechSynth
+           import io.github.vynride.opencompanion.core.brain.Brain
+           import io.github.vynride.opencompanion.core.bus.EventBus
+           import io.github.vynride.opencompanion.core.bus.Wake
+          @@ -70,6 +71,7 @@ class Ports(
+               val clipboard: Clipboard,
+               val models: ModelStore,
+               val clock: Clock,
+          +    val speechSynth: SpeechSynth? = null,
+           )
+           
+           /**
+          @@ -132,7 +134,7 @@ class Companion(
+                   listener.start()
+                   stopFns += listener::stop
+           
+          -        val synth = config.service(ServiceKind.TTS)?.let { OpenAiSpeechSynth(http, it, config.tts, log) }
+          +        val synth = ports.speechSynth ?: config.service(ServiceKind.TTS)?.let { OpenAiSpeechSynth(http, it, config.tts, log) }
+                   if (synth == null) log.warn("companion", "speech disabled: set the tts model and api key")
+                   val speaker = Speaker(bus, synth, ports.audioOutput, log, scope)
+                   speaker.start()
+          @@ -160,7 +162,7 @@ class Companion(
+                           listOfNotNull(
+                               config.service(ServiceKind.TRANSCRIBE),
+                               config.service(ServiceKind.CHAT),
+          -                    config.service(ServiceKind.TTS),
+          +                    if (ports.speechSynth == null) config.service(ServiceKind.TTS) else null,
+                           ),
+                           log,
+                           scope,
+          diff --git a/core/src/main/kotlin/io/github/vynride/opencompanion/core/config/CompanionConfig.kt b/core/src/main/kotlin/io/github/vynride/opencompanion/core/config/CompanionConfig.kt
+          index c392a79..b67161c 100644
+          --- a/core/src/main/kotlin/io/github/vynride/opencompanion/core/config/CompanionConfig.kt
+          +++ b/core/src/main/kotlin/io/github/vynride/opencompanion/core/config/CompanionConfig.kt
+          @@ -66,7 +66,7 @@ data class WakeWordConfig(
+           )
+           
+           data class SttConfig(
+          -    val language: String = "en",
+          +    val language: String = "pt",
+               val vadThreshold: Float = 0.5f,
+               // Long enough that a mid-sentence thinking pause does not clip the question.
+               val silenceMs: Int = 900,
+          JARVIS_PATCH
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: gradle/actions/setup-gradle@v4
-
       - run: chmod +x gradlew
-
       - run: ./gradlew :app:assembleDebug
-
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenCompanion-APK
+          name: Jarvis-BR-APK
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
